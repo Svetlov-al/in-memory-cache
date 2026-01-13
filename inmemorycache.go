@@ -1,6 +1,7 @@
 package inmemorycache
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -12,15 +13,21 @@ type cacheItem struct {
 }
 
 type cache struct {
-	data map[string]cacheItem
-	mu   sync.Mutex
+	data        map[string]cacheItem
+	mu          sync.Mutex
+	ctx         context.Context
+	cancel      context.CancelFunc
+	cleanupDone sync.WaitGroup
 }
 
 type Cache interface {
 	Get(key string) (interface{}, error)
 	Set(key string, value interface{}, ttl time.Duration) error
 	Delete(key string) error
+	Stop()
 }
+
+const defaultCleanupInterval = 1 * time.Minute
 
 func (c *cache) Get(key string) (interface{}, error) {
 	c.mu.Lock()
@@ -69,9 +76,44 @@ func (c *cache) Delete(key string) error {
 	return nil
 }
 
-func New() Cache {
-	return &cache{
-		data: make(map[string]cacheItem),
-		mu:   sync.Mutex{},
+func (c *cache) cleanupExpired() {
+	ticker := time.NewTicker(defaultCleanupInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+			c.mu.Lock()
+			now := time.Now()
+			for key, item := range c.data {
+				if !item.Expires.IsZero() && now.After(item.Expires) {
+					delete(c.data, key)
+				}
+			}
+			c.mu.Unlock()
+		}
 	}
+}
+
+func (c *cache) Stop() {
+	c.cancel()
+	c.cleanupDone.Wait()
+}
+
+func New() Cache {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &cache{
+		data:   make(map[string]cacheItem),
+		mu:     sync.Mutex{},
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	c.cleanupDone.Add(1)
+	go func() {
+		defer c.cleanupDone.Done()
+		c.cleanupExpired()
+	}()
+	return c
 }
